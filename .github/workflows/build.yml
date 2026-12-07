@@ -1,0 +1,545 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tulis kode proyek
+        run: |
+          mkdir -p proj/app/src/main/java/com/floatlyrics/app
+          cd proj
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FloatingLyrics"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.floatlyrics.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.floatlyrics.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/ic_media_play"
+                  android:label="Floating Lyrics"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating lyrics overlay" />
+                  </service>
+
+                  <service
+                      android:name=".MediaListenerService"
+                      android:exported="true"
+                      android:label="Floating Lyrics"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/floatlyrics/app/MediaListenerService.kt <<'EOF'
+          package com.floatlyrics.app
+
+          import android.service.notification.NotificationListenerService
+
+          /**
+           * Service kosong. Fungsinya cuma bikin app ini punya "akses notifikasi",
+           * dan izin itu yang dibutuhkan Android biar kita boleh baca media session
+           * (judul, artis, posisi lagu) dari Spotify / YouTube Music.
+           */
+          class MediaListenerService : NotificationListenerService()
+          EOF
+          cat > app/src/main/java/com/floatlyrics/app/LrcLib.kt <<'EOF'
+          package com.floatlyrics.app
+
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+
+          data class LrcLine(val timeMs: Long, val text: String)
+
+          object LrcLib {
+              private const val BASE = "https://lrclib.net/api"
+              private val TS = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]""")
+
+              /** Balikin lirik bersinkron (LRC), atau null kalau nggak ketemu / error jaringan. */
+              fun fetch(title: String, artist: String, durationSec: Long): List<LrcLine>? {
+                  try {
+                      val url = StringBuilder("$BASE/get?track_name=${enc(title)}&artist_name=${enc(artist)}")
+                      if (durationSec > 0) url.append("&duration=$durationSec")
+                      httpGet(url.toString())?.let { body ->
+                          synced(JSONObject(body))?.let { return parse(it) }
+                      }
+
+                      // cadangan: cari bebas
+                      httpGet("$BASE/search?track_name=${enc(title)}&artist_name=${enc(artist)}")?.let { body ->
+                          val arr = JSONArray(body)
+                          for (i in 0 until arr.length()) {
+                              synced(arr.getJSONObject(i))?.let { return parse(it) }
+                          }
+                      }
+                  } catch (e: Exception) {
+                      // jaringan putus / JSON aneh -> anggap nggak ketemu
+                  }
+                  return null
+              }
+
+              private fun synced(o: JSONObject): String? {
+                  if (o.isNull("syncedLyrics")) return null
+                  return o.getString("syncedLyrics").takeIf { it.isNotBlank() }
+              }
+
+              fun parse(lrc: String): List<LrcLine> {
+                  val out = ArrayList<LrcLine>()
+                  for (raw in lrc.lines()) {
+                      val matches = TS.findAll(raw).toList()
+                      if (matches.isEmpty()) continue
+                      val text = raw.substring(matches.last().range.last + 1).trim()
+                      for (m in matches) {
+                          val min = m.groupValues[1].toLong()
+                          val sec = m.groupValues[2].toLong()
+                          val frac = m.groupValues[3]
+                          val ms = when (frac.length) {
+                              0 -> 0L
+                              1 -> frac.toLong() * 100
+                              2 -> frac.toLong() * 10
+                              else -> frac.take(3).toLong()
+                          }
+                          out.add(LrcLine(min * 60_000 + sec * 1_000 + ms, text))
+                      }
+                  }
+                  out.sortBy { it.timeMs }
+                  return out
+              }
+
+              private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+              private fun httpGet(url: String): String? {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  try {
+                      c.connectTimeout = 8000
+                      c.readTimeout = 8000
+                      c.setRequestProperty("User-Agent", "FloatingLyrics/1.0 (personal project)")
+                      if (c.responseCode != 200) return null
+                      return c.inputStream.bufferedReader().use { it.readText() }
+                  } finally {
+                      c.disconnect()
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/floatlyrics/app/OverlayService.kt <<'EOF'
+          package com.floatlyrics.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.media.MediaMetadata
+          import android.media.session.MediaController
+          import android.media.session.MediaSessionManager
+          import android.media.session.PlaybackState
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class OverlayService : Service() {
+
+              companion object {
+                  private const val CHANNEL = "floating_lyrics"
+
+                  /** Geser sinkronisasi (ms). Positif = lirik muncul lebih cepat. Ubah kalau terasa telat/kecepetan. */
+                  private const val OFFSET_MS = 0L
+
+                  /** Aplikasi musik yang dipantau. Tambah package lain di sini kalau perlu. */
+                  private val PLAYERS = setOf(
+                      "com.spotify.music",
+                      "com.google.android.apps.youtube.music"
+                  )
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var wm: WindowManager
+              private var root: LinearLayout? = null
+              private lateinit var tvNow: TextView
+              private lateinit var tvNext: TextView
+
+              private var currentKey = ""
+              private var lines: List<LrcLine>? = null
+              private var loading = false
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      try {
+                          update()
+                      } catch (e: Exception) {
+                          show("Error: ${e.message}", "")
+                      }
+                      handler.postDelayed(this, 250)
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startAsForeground()
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  buildOverlay()
+                  handler.post(tick)
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(tick)
+                  root?.let {
+                      try {
+                          wm.removeView(it)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  super.onDestroy()
+              }
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Floating Lyrics", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val n = Notification.Builder(this, CHANNEL)
+                      .setContentTitle("Floating Lyrics aktif")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun buildOverlay() {
+                  tvNow = TextView(this).apply {
+                      textSize = 22f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      setShadowLayer(8f, 0f, 2f, Color.BLACK)
+                      setTypeface(typeface, Typeface.BOLD)
+                  }
+                  tvNext = TextView(this).apply {
+                      textSize = 15f
+                      setTextColor(Color.argb(170, 255, 255, 255))
+                      gravity = Gravity.CENTER
+                      setShadowLayer(6f, 0f, 2f, Color.BLACK)
+                  }
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(8), dp(16), dp(8))
+                      addView(tvNow)
+                      addView(tvNext)
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                      y = dp(90)
+                  }
+                  wm.addView(box, lp)
+                  root = box
+                  show("", "")
+              }
+
+              private fun pickController(): MediaController? {
+                  val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+                  val sessions = msm.getActiveSessions(ComponentName(this, MediaListenerService::class.java))
+                  val mine = sessions.filter { it.packageName in PLAYERS }
+                  return mine.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                      ?: mine.firstOrNull()
+              }
+
+              private fun position(c: MediaController): Long {
+                  val st = c.playbackState ?: return 0L
+                  if (st.state != PlaybackState.STATE_PLAYING) return st.position.coerceAtLeast(0L)
+                  val delta = SystemClock.elapsedRealtime() - st.lastPositionUpdateTime
+                  return (st.position + (delta * st.playbackSpeed).toLong()).coerceAtLeast(0L)
+              }
+
+              private fun update() {
+                  val c = try {
+                      pickController()
+                  } catch (e: SecurityException) {
+                      show("Aktifkan akses notifikasi buat app ini", "")
+                      return
+                  }
+                  if (c == null) {
+                      show("", "")
+                      return
+                  }
+
+                  val md = c.metadata
+                  val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+                  val artist = (md?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                      ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)).orEmpty()
+                  if (title.isBlank()) {
+                      show("", "")
+                      return
+                  }
+                  val durMs = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+
+                  val key = "$artist|$title"
+                  if (key != currentKey) {
+                      currentKey = key
+                      lines = null
+                      loading = true
+                      Thread {
+                          val result = LrcLib.fetch(title, artist, durMs / 1000)
+                          handler.post {
+                              if (key == currentKey) {
+                                  lines = result
+                                  loading = false
+                              }
+                          }
+                      }.start()
+                  }
+
+                  if (loading) {
+                      show("Nyari lirik…", "$title – $artist")
+                      return
+                  }
+                  val ls = lines
+                  if (ls == null || ls.isEmpty()) {
+                      show("Lirik nggak ketemu", "$title – $artist")
+                      return
+                  }
+
+                  val pos = position(c) + OFFSET_MS
+                  var idx = -1
+                  for (i in ls.indices) {
+                      if (ls[i].timeMs <= pos) idx = i else break
+                  }
+                  val now = if (idx >= 0) ls[idx].text.ifBlank { "♪" } else "♪"
+                  val next = if (idx + 1 < ls.size) ls[idx + 1].text else ""
+                  show(now, next)
+              }
+
+              private fun show(now: String, next: String) {
+                  if (tvNow.text.toString() != now) tvNow.text = now
+                  if (tvNext.text.toString() != next) tvNext.text = next
+                  tvNext.visibility = if (next.isEmpty()) View.GONE else View.VISIBLE
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/floatlyrics/app/MainActivity.kt <<'EOF'
+          package com.floatlyrics.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 3, pad, pad)
+                  }
+                  status = TextView(this).apply { textSize = 16f }
+                  col.addView(status)
+
+                  fun btn(label: String, onClick: () -> Unit) {
+                      col.addView(Button(this).apply {
+                          text = label
+                          setOnClickListener { onClick() }
+                      })
+                  }
+
+                  btn("1. Izinkan tampil di atas aplikasi lain") {
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                  }
+                  btn("2. Izinkan akses notifikasi") {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  }
+                  btn("3. Mulai lirik melayang") { startOverlay() }
+                  btn("Stop") { stopService(Intent(this, OverlayService::class.java)) }
+
+                  setContentView(ScrollView(this).apply { addView(col) })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val overlay = Settings.canDrawOverlays(this)
+                  val listeners = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
+                  val notif = listeners.contains(packageName)
+                  status.text = "Overlay: ${if (overlay) "✅" else "❌"}\n" +
+                      "Akses notifikasi: ${if (notif) "✅" else "❌"}\n\n" +
+                      "Putar lagu di Spotify / YouTube Music, lalu tekan tombol 3."
+              }
+
+              private fun startOverlay() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Izin overlay belum aktif (tombol 1)", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  startForegroundService(Intent(this, OverlayService::class.java))
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+
+      - name: Simpan APK sebagai artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatingLyrics-debug-apk
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Bikin Release biar APK gampang diunduh dari HP
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: proj/app/build/outputs/apk/debug/app-debug.apk
